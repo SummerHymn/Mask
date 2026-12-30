@@ -1,0 +1,273 @@
+"""V0.2.1 列路由分类器：正则命中率 -> 布尔FLAG保护 -> 场景加权关键词 -> 数值分布画像 -> 模糊/语义匹配。"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional
+
+from rapidfuzz import fuzz
+
+from core.numeric import is_excel_error, is_formula
+from core.semantic import NullSemanticScorer, SemanticScorer
+from core.text_scrubber import DEFAULT_RULES_PATH, TextScrubber
+
+
+DEFAULT_PROFILE_PATH = Path(__file__).resolve().parent.parent / "config" / "profiles" / "procurement.json"
+YEAR_RANGE_RE = re.compile(r"\d{2,4}\s*[-~—至]\s*\d{2,4}")
+FLAG_HEADER_HINTS = ("是否", "能否", "有无", "flag", "标志", "标记")
+FLAG_VALUES = {"是", "否", "y", "n", "yes", "no", "true", "false", "0", "1"}
+
+
+@dataclass
+class ColumnDecision:
+    col_index: int
+    header: str
+    category: str
+    action: str  # TOKENIZE / SCALE / FREE_TEXT / KEEP / SKIP_EMPTY
+    prefix: Optional[str] = None
+    domain: str = ""  # 规范化实体域（用于 vault 命名空间，绝不使用原始中文表头）
+    confidence: float = 0.0
+    reason: str = ""
+
+
+@dataclass
+class ColumnProfile:
+    non_empty_count: int
+    numeric_count: int
+    numeric_ratio: float
+    in_unit_range_ratio: float
+    error_count: int
+
+
+PREFIX_MAP = {
+    "DIRECT_ID": "ID",
+    "ORG_SPACE": "ORG",
+    "PHARMA_ENTITY": "DRUG",
+    "FLAG": "FLAG",
+    "FREE_TEXT": "NOTE",
+}
+
+DOMAIN_MAP = {
+    "DIRECT_ID": "DIRECT_ID",
+    "ORG_SPACE": "ORG_SUP",
+    "PHARMA_ENTITY": "PHARMA_ENTITY",
+    "FLAG": "FLAG",
+    "FREE_TEXT": "NOTE",
+}
+
+
+def profile_samples(samples: Iterable[object]) -> ColumnProfile:
+    """提取列的数据分布画像，自动忽略空值与 Excel 错误字符串（#DIV/0! / #N/A）。"""
+    non_empty = 0
+    numeric_count = 0
+    in_unit_range = 0
+    error_count = 0
+
+    for val in samples:
+        if val is None or (isinstance(val, str) and not val.strip()):
+            continue
+        if is_excel_error(val):
+            error_count += 1
+            continue
+        if is_formula(val):
+            continue
+        non_empty += 1
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            numeric_count += 1
+            if 0.0 <= float(val) <= 1.0:
+                in_unit_range += 1
+
+    numeric_ratio = (numeric_count / non_empty) if non_empty else 0.0
+    unit_ratio = (in_unit_range / numeric_count) if numeric_count else 0.0
+    return ColumnProfile(
+        non_empty_count=non_empty,
+        numeric_count=numeric_count,
+        numeric_ratio=round(numeric_ratio, 4),
+        in_unit_range_ratio=round(unit_ratio, 4),
+        error_count=error_count,
+    )
+
+
+def _is_flag_values(samples: Iterable[object]) -> bool:
+    vals = [
+        str(s).strip().lower()
+        for s in samples
+        if s is not None and not is_formula(s) and not is_excel_error(s) and str(s).strip() != ""
+    ]
+    if not vals:
+        return False
+    return all(v in FLAG_VALUES for v in vals)
+
+
+class ColumnClassifier:
+    """结合正则抽样、布尔保护、场景关键词权重、数值分布画像与可选语义模型的列分类器。"""
+
+    def __init__(
+        self,
+        rules_path: Optional[Path] = None,
+        profile_path: Optional[Path] = None,
+        scrubber: Optional[TextScrubber] = None,
+        semantic_scorer: Optional[SemanticScorer] = None,
+        fuzzy_threshold: float = 70.0,
+        max_header_len: int = 20,
+    ) -> None:
+        r_path = Path(rules_path) if rules_path else DEFAULT_RULES_PATH
+        with r_path.open("r", encoding="utf-8") as f:
+            rules_cfg = json.load(f)
+        self.category_keywords: Dict[str, List[str]] = rules_cfg.get("category_keywords", {})
+
+        p_path = Path(profile_path) if profile_path else DEFAULT_PROFILE_PATH
+        if p_path.exists():
+            with p_path.open("r", encoding="utf-8") as f:
+                profile_cfg = json.load(f)
+            self.category_weights: Dict[str, Dict[str, float]] = profile_cfg.get("category_weights", {})
+        else:
+            self.category_weights = {}
+
+        self.scrubber = scrubber or TextScrubber(rules_path=r_path)
+        self.semantic_scorer: SemanticScorer = semantic_scorer or NullSemanticScorer()
+        self.fuzzy_threshold = fuzzy_threshold
+        self.max_header_len = max_header_len
+
+    def classify(self, col_index: int, header: Optional[str], samples: Iterable[object]) -> ColumnDecision:
+        header_str = "" if header is None else str(header).strip()
+        sample_list = list(samples)
+        non_empty = [s for s in sample_list if s is not None and str(s).strip() != ""]
+
+        if not header_str and not non_empty:
+            return ColumnDecision(col_index, "", "EMPTY", "SKIP_EMPTY", confidence=1.0, reason="空列")
+
+        # 0. 超长说明表头（如合并长注释）：不销毁数据，改为整格 NOTE 令牌化（防误判为供应商列）
+        if len(header_str) > self.max_header_len:
+            return ColumnDecision(
+                col_index, header_str, "FREE_TEXT", "TOKENIZE", prefix="NOTE", domain="NOTE",
+                confidence=0.9, reason=f"超长说明表头({len(header_str)}>{self.max_header_len})，整格 NOTE 令牌化",
+            )
+
+        # 1. 强特征正则抽样优先
+        rule_rates = self.scrubber.detect_column_rule_rates(non_empty)
+        for rule_name in ("PHONE", "ID_CARD", "EMAIL", "LANDLINE", "BATCH_NO", "DATE"):
+            rate = rule_rates.get(rule_name, 0.0)
+            if rate >= 0.7:
+                if rule_name == "DATE":
+                    return ColumnDecision(col_index, header_str, "DATE_TIME", "FREE_TEXT", domain="NOTE", confidence=rate, reason=f"正则命中率 {rule_name}={rate}")
+                return ColumnDecision(col_index, header_str, "DIRECT_ID", "TOKENIZE", prefix=rule_name, domain=f"DIRECT_{rule_name}", confidence=rate, reason=f"正则命中率 {rule_name}={rate}")
+
+        # 2. 布尔/标志列硬保护（优先级高于品种/合格实体关键词）
+        if header_str:
+            hl = header_str.lower()
+            if any(h in hl for h in FLAG_HEADER_HINTS) or _is_flag_values(sample_list):
+                return ColumnDecision(
+                    col_index, header_str, "FLAG", "KEEP", domain="FLAG",
+                    confidence=0.95, reason="布尔/标志列保护（保留原枚举，不混入实体 Token）",
+                )
+        elif _is_flag_values(sample_list):
+            return ColumnDecision(
+                col_index, f"<COL_{col_index}>", "FLAG", "KEEP", domain="FLAG",
+                confidence=0.9, reason="值域为二值标志（保留原枚举）",
+            )
+
+        # 3. 场景关键词加权匹配（高置信度优先）
+        if header_str:
+            hl = header_str.lower()
+            # 区分组别与供应商（避免共撞 ORG 域）
+            if any(k in hl for k in ("所属组", "组别", "部门", "团队", "采购组", "小组")):
+                return ColumnDecision(
+                    col_index, header_str, "ORG_SPACE", "TOKENIZE", prefix="GRP", domain="ORG_GRP",
+                    confidence=0.95, reason="场景关键词匹配(内部组)",
+                )
+            if any(k in hl for k in ("客户", "供应商", "供货商", "饮片厂", "饮片企业", "公司", "合作社", "生产厂家")):
+                return ColumnDecision(
+                    col_index, header_str, "ORG_SPACE", "TOKENIZE", prefix="SUP", domain="ORG_SUP",
+                    confidence=0.95, reason="场景关键词匹配(供应商/客户/厂)",
+                )
+
+            best_cat, best_w, best_kw = None, 0.0, ""
+            for cat, kw_map in self.category_weights.items():
+                for kw, w in kw_map.items():
+                    if kw.lower() in hl and float(w) > best_w:
+                        best_cat, best_w, best_kw = cat, float(w), kw
+            if best_cat and best_w >= 0.8:
+                return self._decision_from_category(col_index, header_str, best_cat, round(best_w, 2), f"场景加权关键词 '{best_kw}' ({best_w})")
+
+        # 4. 数值分布画像（解决如 "24-26累计" 隐含比率列的问题）
+        prof = profile_samples(sample_list)
+        if prof.numeric_count >= 3 and prof.numeric_ratio >= 0.7:
+            if prof.in_unit_range_ratio >= 0.9:
+                return ColumnDecision(
+                    col_index, header_str or f"<COL_{col_index}>", "RATE_RATIO", "KEEP", domain="RATE_RATIO",
+                    confidence=round(min(0.95, prof.in_unit_range_ratio), 2),
+                    reason=f"数值分布画像：数值占比={prof.numeric_ratio:.0%}，[0,1]比率区间占比={prof.in_unit_range_ratio:.0%}",
+                )
+            return ColumnDecision(
+                col_index, header_str or f"<COL_{col_index}>", "NUMERIC_AMOUNT", "SCALE", domain="NUMERIC_AMOUNT",
+                confidence=round(prof.numeric_ratio, 2),
+                reason=f"数值分布画像：数值占比={prof.numeric_ratio:.0%}，非常规[0,1]比率",
+            )
+
+        # 5. 可选语义模型评分 + rapidfuzz 模糊匹配
+        if header_str:
+            sem_scores = self.semantic_scorer.score(header_str)
+            if sem_scores:
+                sem_cat, sem_val = max(sem_scores.items(), key=lambda x: x[1])
+                if sem_val >= 0.75:
+                    return self._decision_from_category(col_index, header_str, sem_cat, round(sem_val, 2), f"语义模型评分 ({sem_val:.2f})")
+
+            best_cat, best_score, best_kw = None, 0.0, ""
+            for cat, kws in self.category_keywords.items():
+                for kw in kws:
+                    score = fuzz.partial_ratio(kw.lower(), header_str.lower())
+                    if score > best_score:
+                        best_cat, best_score, best_kw = cat, float(score), kw
+            if best_cat and best_score >= self.fuzzy_threshold:
+                return self._decision_from_category(col_index, header_str, best_cat, round(best_score / 100.0, 2), f"模糊匹配 '{best_kw}' ({best_score:.0f})")
+
+        # 6. 未识别列：兜底走自由文本扫描（对公式自动跳过，对复合键做安全整词替换）
+        return ColumnDecision(
+            col_index, header_str or f"<COL_{col_index}>", "FREE_TEXT", "FREE_TEXT", domain="FREE_TEXT",
+            confidence=0.5, reason="未明确识别，降级为自由文本兜底扫描",
+        )
+
+    def apply_neighbor_context(self, decisions: List[ColumnDecision]) -> List[ColumnDecision]:
+        """利用相邻列上下文二次校准隐含比率列（如 '24-26累计' 邻接 '24年合格'）。"""
+        for i, dec in enumerate(decisions):
+            if dec.category in ("RATE_RATIO", "NUMERIC_AMOUNT", "FLAG", "SKIP_EMPTY"):
+                continue
+            header_hint = bool(
+                YEAR_RANGE_RE.search(dec.header)
+                or any(k in dec.header for k in ("累计", "综合", "均值", "汇总"))
+            )
+            if not header_hint:
+                continue
+            neighbors = []
+            if i > 0:
+                neighbors.append(decisions[i - 1])
+            if i + 1 < len(decisions):
+                neighbors.append(decisions[i + 1])
+            if any(nb.category == "RATE_RATIO" for nb in neighbors):
+                decisions[i] = ColumnDecision(
+                    col_index=dec.col_index,
+                    header=dec.header,
+                    category="RATE_RATIO",
+                    action="KEEP",
+                    domain="RATE_RATIO",
+                    confidence=0.88,
+                    reason="相邻列上下文校准（时间跨度/累计词 + 邻接 RATE_RATIO 列）",
+                )
+        return decisions
+
+    def _decision_from_category(self, col_index: int, header_str: str, category: str, confidence: float, reason: str) -> ColumnDecision:
+        if category == "RATE_RATIO":
+            return ColumnDecision(col_index, header_str, "RATE_RATIO", "KEEP", domain="RATE_RATIO", confidence=confidence, reason=reason)
+        if category == "FLAG":
+            return ColumnDecision(col_index, header_str, "FLAG", "KEEP", domain="FLAG", confidence=confidence, reason=f"{reason}（布尔标志保留原枚举）")
+        if category == "NUMERIC_AMOUNT":
+            return ColumnDecision(col_index, header_str, "NUMERIC_AMOUNT", "SCALE", domain="NUMERIC_AMOUNT", confidence=confidence, reason=reason)
+        if category == "FREE_TEXT":
+            return ColumnDecision(col_index, header_str, "FREE_TEXT", "TOKENIZE", prefix="NOTE", domain="NOTE", confidence=confidence, reason=f"{reason}（整格 NOTE 令牌化防明文攻击）")
+        prefix = PREFIX_MAP.get(category, "ENT")
+        domain = DOMAIN_MAP.get(category, category)
+        return ColumnDecision(col_index, header_str, category, "TOKENIZE", prefix=prefix, domain=domain, confidence=confidence, reason=reason)
