@@ -170,6 +170,17 @@ class Vault:
         if scale_cols and "group_id" not in scale_cols:
             # 平滑迁移 V0.4 旧表：补加可空 group_id 列
             self.conn.execute("ALTER TABLE numeric_scale ADD COLUMN group_id TEXT")
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS header_columns (
+                sheet_name TEXT NOT NULL,
+                col_index INTEGER NOT NULL,
+                col_token TEXT NOT NULL,
+                raw_header TEXT NOT NULL,
+                PRIMARY KEY (sheet_name, col_index)
+            )
+            """
+        )
         self.conn.commit()
 
     def _rebuild_prefix_seq(self) -> None:
@@ -343,6 +354,23 @@ class Vault:
         )
         self._commit()
         return float(default_factor)
+
+    def record_header_column(
+        self,
+        sheet_name: str,
+        col_index: int,
+        col_token: str,
+        raw_header: str,
+    ) -> None:
+        """按工作表与 1-based 列号记录原始表头与 COL_XX 对应关系（允许同行重名表头）。"""
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO header_columns (sheet_name, col_index, col_token, raw_header)
+            VALUES (?, ?, ?, ?)
+            """,
+            (sheet_name, int(col_index), col_token, raw_header),
+        )
+        self._commit()
 
     def get_reverse_map(self, domain: Optional[str] = None) -> Dict[str, str]:
         """导出 token -> raw_value 映射字典；全局导出时若发现重复 token 显式报错。"""

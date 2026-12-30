@@ -399,12 +399,13 @@ def desensitize_xlsx(
                 masked_h = f"COL_{c:02d}"
                 masked_headers[c] = masked_h
 
-                # 记录表头映射到 vault.db（带 sheet 前缀避免同名表头冲突）
+                # 记录表头映射到 vault.db（带 sheet 前缀避免同名表头冲突；header_columns 按列号记录重名表头）
                 if dec.header and not dec.header.startswith("<COL_"):
                     vault.conn.execute(
                         "INSERT OR IGNORE INTO token_map (domain, raw_value, token) VALUES (?, ?, ?)",
                         ("__HEADER__", f"{ws.title}:{dec.header}", f"{ws.title}!{masked_h}"),
                     )
+                    vault.record_header_column(ws.title, c, masked_h, dec.header)
 
             scale_cols = [c for c, dec in dec_by_col.items() if dec.action == "SCALE"]
             col_groups = assign_scale_groups(
