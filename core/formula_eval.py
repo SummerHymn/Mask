@@ -543,6 +543,55 @@ def assign_scale_groups(
                         _union(c1, c2)
                 continue
             cleaned = _QUOTED_STR_RE.sub("", expr)
+            # 横向勾稽等式比较（如 IF(ROUND(D43,2)=ROUND(H43,2), IF(ROUND(E43,2)=ROUND(I43,2), ...), ...)）
+            # 将每个等式比较两侧引用的 SCALE 列并入同一缩放组，保持同一时期左右两边平衡
+            if "=" in cleaned[1:]:
+                def _union_if_equalities(node_expr: str) -> None:
+                    inner_if = _strip_outer_func(node_expr, "IF")
+                    if inner_if is not None:
+                        parts = _split_top_level_args(inner_if)
+                        if not parts or len(parts) < 2:
+                            return
+                        cond = parts[0]
+                        if "=" in cond:
+                            sides = re.split(r"<=|>=|<>|=|<|>", cond, maxsplit=1)
+                            if len(sides) == 2:
+                                left_cols = [
+                                    column_index_from_string(m.group(1))
+                                    for m in _SINGLE_CELL_REF_RE.finditer(sides[0])
+                                    if column_index_from_string(m.group(1)) in scale_set
+                                ]
+                                right_cols = [
+                                    column_index_from_string(m.group(1))
+                                    for m in _SINGLE_CELL_REF_RE.finditer(sides[1])
+                                    if column_index_from_string(m.group(1)) in scale_set
+                                ]
+                                if left_cols and right_cols:
+                                    anchor = left_cols[0]
+                                    for cc in left_cols[1:] + right_cols:
+                                        _union(anchor, cc)
+                        for sub in parts[1:]:
+                            _union_if_equalities(sub)
+                        return
+                    if "=" in node_expr:
+                        sides = re.split(r"<=|>=|<>|=|<|>", node_expr, maxsplit=1)
+                        if len(sides) == 2:
+                            left_cols = [
+                                column_index_from_string(m.group(1))
+                                for m in _SINGLE_CELL_REF_RE.finditer(sides[0])
+                                if column_index_from_string(m.group(1)) in scale_set
+                            ]
+                            right_cols = [
+                                column_index_from_string(m.group(1))
+                                for m in _SINGLE_CELL_REF_RE.finditer(sides[1])
+                                if column_index_from_string(m.group(1)) in scale_set
+                            ]
+                            if left_cols and right_cols:
+                                anchor = left_cols[0]
+                                for cc in left_cols[1:] + right_cols:
+                                    _union(anchor, cc)
+
+                _union_if_equalities(cleaned[1:].strip())
             if not (re.search(r"\bSUM\s*\(", cleaned, re.IGNORECASE) or "+" in cleaned or "-" in cleaned):
                 continue
             referenced_scale_cols: List[int] = []

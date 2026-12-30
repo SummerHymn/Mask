@@ -113,9 +113,15 @@ class Restorer:
         output_path: Optional[Path | str] = None,
         restore_numbers: bool = True,
         dry_run: bool = False,
+        allow_values_view: bool = False,
     ) -> RestoreStats:
         """还原单个文件（自动识别 .xlsx 或文本类 .md / .txt / .csv）；dry_run=True 时仅预览统计不写盘。"""
         src = Path(input_path)
+        if not allow_values_view and src.suffix.lower() == ".xlsx" and "_values_for_llm" in src.stem.lower():
+            raise ValueError(
+                f"检测到输入文件 '{src.name}' 是供 LLM 阅读的值视图（不含公式，不可逆），"
+                "已拦截还原以防公式丢失。请改选对应的 'masked.xlsx'（公式保留版）进行还原。"
+            )
         if output_path is None:
             dst = src.with_name(f"{src.stem}_restored{src.suffix}")
         else:

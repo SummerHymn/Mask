@@ -147,6 +147,51 @@ def normalize_headers(
     return normalized
 
 
+_GENERIC_FINANCIAL_HEADERS = frozenset({
+    "资产",
+    "负债",
+    "负债和所有者权益",
+    "负债和所有者权益（或股东权益）",
+    "负债和所有者权益(或股东权益)",
+    "所有者权益",
+    "所有者权益（或股东权益）",
+    "所有者权益(或股东权益)",
+    "行次",
+    "年初数",
+    "期末数",
+    "期初数",
+    "期初余额",
+    "期末余额",
+    "年初余额",
+    "年末余额",
+    "本月数",
+    "本年累计",
+    "本年累计数",
+    "上期数",
+    "本期数",
+    "上年同期",
+    "上年数",
+    "金额",
+    "项目",
+    "序号",
+    "单位",
+    "科目",
+    "科目名称",
+    "科目编码",
+    "借方",
+    "贷方",
+    "余额",
+    "备注",
+})
+
+
+def _is_generic_financial_header(header_val: object) -> bool:
+    if not isinstance(header_val, str):
+        return False
+    clean = re.sub(r"\s+", "", header_val).strip()
+    return clean in _GENERIC_FINANCIAL_HEADERS
+
+
 _HEADER_ABOVE_TAX_ID_RE = re.compile(
     r"(?<![0-9A-Za-z])(?=[0-9A-Z]*[0-9])[0-9A-Z]{15,20}(?![0-9A-Za-z])"
 )
@@ -342,6 +387,7 @@ def desensitize_xlsx(
     sum_ref_cols_by_sheet: Dict[str, set[int]] = {}
     unresolved_formula_cells: List[Tuple[str, int, int, str]] = []
     recomputed_concat_cells: set[Tuple[str, int, int]] = set()
+    deferred_cross_sheet_if_cells: List[Tuple[object, object, str, int, int, str, object, Optional[float], Dict[int, str]]] = []
     warnings: List[str] = []
     if xls_warning is not None:
         warnings.append(xls_warning)
@@ -730,6 +776,12 @@ def desensitize_xlsx(
                     v_cell = ws_vals.cell(r, c)
                     dec = dec_by_col.get(c)
                     eff_factor = col_factors.get(c)
+                    if "!" in formula_str:
+                        # 延后至 Pass 2 全部工作表完成自由文本/NOTE 脱敏后再统一求值，防止跨表引用抓到脱敏前明文
+                        deferred_cross_sheet_if_cells.append(
+                            (ws, ws_vals, ws.title, r, c, formula_str, dec, eff_factor, col_groups)
+                        )
+                        continue
                     ok, computed = _eval_if_round_formula(formula_str, ws_vals, wb_vals=wb_vals)
                     if ok:
                         v_cell.value = computed
@@ -834,18 +886,20 @@ def desensitize_xlsx(
                         sum_refs.add(int(m_col.group(1)))
             sum_ref_cols_by_sheet[ws.title] = sum_refs
 
-            # Pass 3: 表头脱敏写入（仅写入已识别的非空列头，不碰汇总行/合并副格）
+            # Pass 3: 表头脱敏写入（仅写入已识别的非空列头，保留标准通用财务表头，不碰汇总行/合并副格）
             for c, masked_h in masked_headers.items():
                 for hr in hdet.header_rows:
                     h_cell = ws.cell(hr, c)
                     if not isinstance(h_cell, MergedCell) and not is_formula(h_cell.value):
                         if h_cell.value is not None and str(h_cell.value).strip() != "":
-                            h_cell.value = masked_h
+                            if not _is_generic_financial_header(h_cell.value):
+                                h_cell.value = masked_h
                     if ws_vals is not None:
                         vh_cell = ws_vals.cell(hr, c)
                         if not isinstance(vh_cell, MergedCell):
                             if vh_cell.value is not None and str(vh_cell.value).strip() != "":
-                                vh_cell.value = masked_h
+                                if not _is_generic_financial_header(vh_cell.value):
+                                    vh_cell.value = masked_h
 
             # 高敏防指纹模式：对 RATE_RATIO 列执行比率轻度舍入（消除 15 位小数跨表指纹）
             if round_ratios is not None:
@@ -870,6 +924,31 @@ def desensitize_xlsx(
                 if dec.action == "SKIP_EMPTY":
                     continue
                 audit_records.append((ws.title, dec, masked_headers[dec.col_index], replaced_counts.get(dec.col_index, 0), dec.col_index in formula_cols))
+
+        # Pass 2c: 统一求值跨表 IF/ROUND 公式（此时全部工作表的 TOKENIZE 与 FREE_TEXT/NOTE 脱敏均已完成）
+        for _ws_c, ws_vals_c, s_title_c, r_c, c_c, formula_str_c, dec_c, eff_factor_c, col_groups_c in deferred_cross_sheet_if_cells:
+            v_cell_c = ws_vals_c.cell(r_c, c_c)
+            if isinstance(v_cell_c, MergedCell):
+                continue
+            ok_c, computed_c = _eval_if_round_formula(formula_str_c, ws_vals_c, wb_vals=wb_vals)
+            if ok_c:
+                v_cell_c.value = computed_c
+                if isinstance(computed_c, str):
+                    recomputed_concat_cells.add((s_title_c, r_c, c_c))
+            elif v_cell_c.value is None:
+                unresolved_formula_cells.append((s_title_c, r_c, c_c, formula_str_c))
+            elif dec_c is not None and dec_c.action == "SCALE":
+                fallback_f_c = eff_factor_c if eff_factor_c is not None else _resolve_group_factor(col_groups_c.get(c_c, f"{s_title_c}_G0"))
+                v_cell_c.value = scale_value(v_cell_c.value, fallback_f_c)
+            elif dec_c is not None and dec_c.action == "FREE_TEXT" and isinstance(v_cell_c.value, str) and v_cell_c.value.strip():
+                res_vc = scrubber.scrub(v_cell_c.value)
+                if res_vc.total_hits > 0:
+                    free_text_hits += res_vc.total_hits
+                if re.search(r"[\u4e00-\u9fff]", res_vc.text):
+                    v_cell_c.value = None
+                    unresolved_formula_cells.append((s_title_c, r_c, c_c, formula_str_c))
+                else:
+                    v_cell_c.value = res_vc.text
 
         # Pass 4: 对供应商/客户域执行高相似实体模糊警示扫描（只警示、不自动合并）
         sup_entities = [
@@ -979,8 +1058,9 @@ def desensitize_xlsx(
             f"2. 将 `{ERROR_PLACEHOLDER}` 视为缺失值，**严禁当作 `0` 处理或纳入均值分母**。",
             "3. 计算综合比率/均价时必须使用**加权公式**（`SUM(分子)/SUM(分母)`），**禁止对比率列直接求简单平均**。",
             "4. **缩放组可比性规则**：同一`缩放组`内允许加减、求和、求占比与排序；**严禁将不同缩放组的数值直接相加**。",
-            "5. 输出分析报告或结果表格时，**原样保留所有 Token**（不改大小写、不增删下划线、不拆分复合键），严禁猜测或编造真实名称。",
-            "6. 输出最终结论前请自检：是否排除了汇总行？是否误跨缩放组相加？是否保留了全部 Token？",
+            "5. 新建汇总/分析表时，仅在**同一缩放组**内可安全套用基础 Excel 公式（如 `SUM`、`AVERAGE`、`IF`），避免写死静态结果。",
+            "6. 输出分析报告或结果表格时，**原样保留所有 Token**（不改大小写、不增删下划线、不拆分复合键），严禁猜测或编造真实名称。",
+            "7. 输出最终结论前请自检：是否排除了汇总行？是否误跨缩放组相加？是否保留了全部 Token？",
             "",
             "## 1. 推荐读取文件与安全边界",
             f"- **强烈推荐读取值视图**：`{values_view_path.name}`（已用缓存值替代公式、无外部链接、无空公式列、尾随全空行列已裁剪，适合 `pandas` / 大模型直接分析）。"
