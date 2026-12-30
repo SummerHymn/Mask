@@ -46,7 +46,7 @@
 
 1\. 前往本仓库右侧的 \*\*\[Releases](https://github.com/SummerHymn/Mask/releases)\*\* 页面，下载最新的压缩包并解压。
 
-2\. 双击文件夹内的 `Mask01Desktop.exe` 启动图形界面。
+2\. 双击文件夹内的 `Mask.exe`（或旧版 `Mask01Desktop.exe`）启动图形界面。当前桌面版 `.exe` 仅支持 `.xlsx` 文件。
 
 &#x20;  > 提示：当前开源版本未购买商业代码签名证书，Windows 首次运行时如弹出 SmartScreen 提示，可先核对 Release 页面附带的 SHA256 校验值，再点击「更多信息 → 仍要运行」。
 
@@ -62,7 +62,7 @@ git clone \[https://github.com/SummerHymn/Mask.git](https://github.com/SummerHym
 
 cd Mask
 
-\# 创建并激活 Python 3.12 虚拟环境后安装依赖（如 openpyxl、rapidfuzz 等）
+\# 创建并激活 Python 3.12 虚拟环境后安装依赖（如 openpyxl、rapidfuzz 等；源码运行支持 `.xls` 需额外安装 `xlrd==2.0.2`）
 
 python -B gui.py
 
@@ -122,7 +122,7 @@ python -B gui.py
 
 
 
-当前开源基座（V0.5.3）已通过 410 项单元测试（10 项因缺少本地私有夹具按预期跳过），后续计划：
+当前开源基座（V0.5.4）已通过 414 项单元测试（10 项因缺少本地私有夹具按预期跳过），后续计划：
 
 
 
