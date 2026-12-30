@@ -24,6 +24,10 @@ _COMPOSITE_RATIO_RE = re.compile(
     r"^=\s*(?:\(\s*([^()]+)\s*\)|SUM\(\s*\$?([A-Za-z]+)\$?(\d+)\s*:\s*\$?([A-Za-z]+)\$?(\d+)\s*\))\s*/\s*\$?([A-Za-z]+)\$?(\d+)\s*$",
     re.IGNORECASE,
 )
+_CROSS_SHEET_CELL_RE = re.compile(
+    r"^(?:'([^']+)'|([^'!]+))!\$?([A-Za-z]+)\$?(\d+)$"
+)
+_IF_OR_ROUND_RE = re.compile(r"^=\s*(?:IF|ROUND)\s*\(", re.IGNORECASE)
 
 
 def _eval_simple_concat(formula: str, ws_vals) -> Tuple[bool, object]:
@@ -217,6 +221,240 @@ def _eval_simple_sum(formula: str, ws_vals) -> Tuple[bool, object]:
     return True, round(total, 6)
 
 
+def _split_top_level_args(arg_str: str) -> Optional[List[str]]:
+    """按顶层逗号拆分函数参数（忽略双引号内与嵌套括号内的逗号）。"""
+    args: List[str] = []
+    buf: List[str] = []
+    depth = 0
+    in_quote = False
+    i = 0
+    while i < len(arg_str):
+        ch = arg_str[i]
+        if ch == '"':
+            buf.append(ch)
+            if in_quote and i + 1 < len(arg_str) and arg_str[i + 1] == '"':
+                buf.append('"')
+                i += 1
+            else:
+                in_quote = not in_quote
+        elif not in_quote:
+            if ch == "(":
+                depth += 1
+                buf.append(ch)
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    return None
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                args.append("".join(buf).strip())
+                buf = []
+            else:
+                buf.append(ch)
+        else:
+            buf.append(ch)
+        i += 1
+    if in_quote or depth != 0:
+        return None
+    args.append("".join(buf).strip())
+    return args
+
+
+def _strip_outer_func(expr: str, func_name: str) -> Optional[str]:
+    """若 expr 形如 FUNC(...)（括号匹配到末尾），返回括号内参数字符串。"""
+    s = expr.strip()
+    prefix = func_name.upper() + "("
+    if not s.upper().startswith(prefix) or not s.endswith(")"):
+        return None
+    depth = 0
+    in_quote = False
+    i = len(prefix) - 1
+    while i < len(s):
+        ch = s[i]
+        if ch == '"':
+            if in_quote and i + 1 < len(s) and s[i + 1] == '"':
+                i += 1
+            else:
+                in_quote = not in_quote
+        elif not in_quote:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    if i == len(s) - 1:
+                        return s[len(prefix) : -1]
+                    return None
+        i += 1
+    return None
+
+
+def _eval_scalar_expr(expr: str, ws_vals, wb_vals=None) -> Tuple[bool, object]:
+    """安全递归求值标量表达式（字面量/单格/跨表 Sheet!Cell/ROUND/嵌套 IF）。禁止使用 eval()。"""
+    s = expr.strip()
+    if not s:
+        return False, None
+
+    # 1) 双引号字符串字面量
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        inner = s[1:-1]
+        # 确认首尾引号确实是同一对字符串
+        i = 0
+        valid = True
+        while i < len(inner):
+            if inner[i] == '"':
+                if i + 1 < len(inner) and inner[i + 1] == '"':
+                    i += 2
+                    continue
+                valid = False
+                break
+            i += 1
+        if valid:
+            return True, inner.replace('""', '"')
+
+    # 2) 数字字面量
+    if re.match(r"^-?\d+(?:\.\d+)?$", s):
+        return True, float(s) if "." in s else int(s)
+
+    # 3) 跨表引用 Sheet!Cell（含中文或带单引号 Sheet 名）
+    m_cs = _CROSS_SHEET_CELL_RE.match(s)
+    if m_cs:
+        sheet_name = (m_cs.group(1) or m_cs.group(2) or "").strip()
+        target_wb = wb_vals if wb_vals is not None else getattr(ws_vals, "parent", None)
+        if target_wb is None or sheet_name not in target_wb.sheetnames:
+            return False, None
+        target_ws = target_wb[sheet_name]
+        col = column_index_from_string(m_cs.group(3))
+        row = int(m_cs.group(4))
+        return True, target_ws.cell(row, col).value
+
+    # 4) 单表引用 Cell
+    m_cell = _CELL_REF_RE.match(s)
+    if m_cell:
+        col = column_index_from_string(m_cell.group(1))
+        row = int(m_cell.group(2))
+        return True, ws_vals.cell(row, col).value
+
+    # 5) ROUND(expr, digits)
+    round_inner = _strip_outer_func(s, "ROUND")
+    if round_inner is not None:
+        args = _split_top_level_args(round_inner)
+        if not args or len(args) != 2:
+            return False, None
+        ok_v, val = _eval_scalar_expr(args[0], ws_vals, wb_vals=wb_vals)
+        ok_n, nd = _eval_scalar_expr(args[1], ws_vals, wb_vals=wb_vals)
+        if not ok_v or not ok_n:
+            return False, None
+        if val is None or val == "":
+            return False, None
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return False, None
+        if isinstance(nd, bool) or not isinstance(nd, (int, float)):
+            return False, None
+        return True, round(float(val), int(nd))
+
+    # 6) 嵌套 IF(cond, true_expr, false_expr)
+    if_inner = _strip_outer_func(s, "IF")
+    if if_inner is not None:
+        return _eval_if_args(if_inner, ws_vals, wb_vals=wb_vals)
+
+    # 7) 简单 +/- 算术表达式
+    ok_add, add_val = _eval_add_sub_expr(s, ws_vals)
+    if ok_add:
+        return True, add_val
+
+    return False, None
+
+
+def _eval_if_args(if_inner: str, ws_vals, wb_vals=None) -> Tuple[bool, object]:
+    args = _split_top_level_args(if_inner)
+    if not args or len(args) not in (2, 3):
+        return False, None
+    cond_str = args[0]
+    true_expr = args[1]
+    false_expr = args[2] if len(args) == 3 else "FALSE"
+
+    # 在顶层拆分比较运算符（忽略引号与括号内）
+    op_pos = -1
+    op_str = ""
+    depth = 0
+    in_quote = False
+    i = 0
+    while i < len(cond_str):
+        ch = cond_str[i]
+        if ch == '"':
+            if in_quote and i + 1 < len(cond_str) and cond_str[i + 1] == '"':
+                i += 1
+            else:
+                in_quote = not in_quote
+        elif not in_quote:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif depth == 0:
+                two = cond_str[i : i + 2]
+                if two in ("<>", "<=", ">="):
+                    op_pos = i
+                    op_str = two
+                    break
+                if ch in ("=", "<", ">"):
+                    op_pos = i
+                    op_str = ch
+                    break
+        i += 1
+    if op_pos < 0:
+        return False, None
+
+    lhs_str = cond_str[:op_pos].strip()
+    rhs_str = cond_str[op_pos + len(op_str) :].strip()
+    ok_l, lhs = _eval_scalar_expr(lhs_str, ws_vals, wb_vals=wb_vals)
+    ok_r, rhs = _eval_scalar_expr(rhs_str, ws_vals, wb_vals=wb_vals)
+    if not ok_l or not ok_r:
+        return False, None
+
+    # Excel 语义：None 与 "" 视作相等
+    l_norm = "" if lhs is None else lhs
+    r_norm = "" if rhs is None else rhs
+    both_num = (
+        isinstance(l_norm, (int, float))
+        and not isinstance(l_norm, bool)
+        and isinstance(r_norm, (int, float))
+        and not isinstance(r_norm, bool)
+    )
+    try:
+        if op_str == "=":
+            cond_ok = (float(l_norm) == float(r_norm)) if both_num else (l_norm == r_norm)
+        elif op_str == "<>":
+            cond_ok = (float(l_norm) != float(r_norm)) if both_num else (l_norm != r_norm)
+        elif op_str == "<":
+            cond_ok = float(l_norm) < float(r_norm) if both_num else str(l_norm) < str(r_norm)
+        elif op_str == ">":
+            cond_ok = float(l_norm) > float(r_norm) if both_num else str(l_norm) > str(r_norm)
+        elif op_str == "<=":
+            cond_ok = float(l_norm) <= float(r_norm) if both_num else str(l_norm) <= str(r_norm)
+        elif op_str == ">=":
+            cond_ok = float(l_norm) >= float(r_norm) if both_num else str(l_norm) >= str(r_norm)
+        else:
+            return False, None
+    except Exception:
+        return False, None
+
+    chosen = true_expr if cond_ok else false_expr
+    if chosen.upper() == "FALSE":
+        return True, False
+    if chosen.upper() == "TRUE":
+        return True, True
+    return _eval_scalar_expr(chosen, ws_vals, wb_vals=wb_vals)
+
+
+def _eval_if_round_formula(formula: str, ws_vals, wb_vals=None) -> Tuple[bool, object]:
+    """安全离线求值 IF / ROUND / 简单跨表引用公式（覆盖嵌套 IF+ROUND 与空串判断）。"""
+    if not isinstance(formula, str) or not _IF_OR_ROUND_RE.match(formula):
+        return False, None
+    return _eval_scalar_expr(formula[1:].strip(), ws_vals, wb_vals=wb_vals)
+
+
 def _infer_formula_col_factor(
     ws,
     col_idx: int,
@@ -265,8 +503,14 @@ def assign_scale_groups(
     scale_cols: List[int],
     formula_cols: set[int],
     data_start_row: int = 2,
+    same_sheet_group: bool = False,
 ) -> Dict[int, str]:
-    """单表缩放分组（Union-Find）：将 SUM/+/- 以及复合比率公式（如 =(E+F)/D）涉及的原子列并入同一缩放组。"""
+    """单表缩放分组（Union-Find）：将 SUM/+/- 以及复合比率公式（如 =(E+F)/D）涉及的原子列并入同一缩放组。
+    当 same_sheet_group=True（如源自 .xls 纯值转换、无公式依赖图）时，同表全部 SCALE 列默认归入同一缩放组。
+    """
+    if same_sheet_group:
+        gid = f"{ws.title}_XLS_G1"
+        return {c: gid for c in sorted(scale_cols)}
     scale_set = set(scale_cols)
     parent: Dict[int, int] = {c: c for c in scale_cols}
 

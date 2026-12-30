@@ -11,6 +11,10 @@ from core.numeric import is_excel_error, is_formula
 SUMMARY_MARKERS = ("总计", "合计", "小计", "total", "subtotal", "grand total")
 
 
+class EmptySheetError(ValueError):
+    """纯空白占位工作表（无任何非空单元格），用于与'非空但无可信表头'区分。"""
+
+
 @dataclass
 class HeaderDetection:
     header_rows: List[int]  # 1-based Excel 行号列表（多级表头如 [1, 2]）
@@ -86,7 +90,19 @@ def detect_headers(ws, scan_rows: int = 10, max_scan_col: int = 60) -> HeaderDet
     limit_col = min(ws.max_column, max_scan_col)
 
     if limit_row == 0 or limit_col == 0:
-        raise ValueError(f"工作表 '{ws.title}' 为空，无法定位表头。")
+        raise EmptySheetError(f"工作表 '{ws.title}' 为空，无法定位表头。")
+
+    has_any_non_empty = False
+    for r in range(1, ws.max_row + 1):
+        for c in range(1, ws.max_column + 1):
+            v = ws.cell(r, c).value
+            if v is not None and (not isinstance(v, str) or v.strip() != ""):
+                has_any_non_empty = True
+                break
+        if has_any_non_empty:
+            break
+    if not has_any_non_empty:
+        raise EmptySheetError(f"工作表 '{ws.title}' 为空，无法定位表头。")
 
     # 1. 利用 auto_filter / freeze_panes 作为强结构提示
     hint_row: Optional[int] = None

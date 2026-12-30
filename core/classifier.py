@@ -20,6 +20,22 @@ YEAR_RANGE_RE = re.compile(r"\d{2,4}\s*[-~—至]\s*\d{2,4}")
 FLAG_HEADER_HINTS = ("是否", "能否", "有无", "flag", "标志", "标记")
 FLAG_VALUES = {"是", "否", "y", "n", "yes", "no", "true", "false", "0", "1"}
 
+# 通用敏感标识词（命中 -> TOKENIZE，禁止按金额 SCALE）
+SENSITIVE_ID_CN_HINTS = (
+    "卡号", "银行卡", "账号", "证件号", "身份证", "手机号", "电话", "工号", "员工编号",
+)
+SENSITIVE_ID_EN_RE = re.compile(
+    r"(?i)(?:^|[^a-z])(?:order\s+id|customer\s+ids?|id)(?:$|[^a-z])"
+)
+
+# 通用结构/序号词（命中 -> KEEP，不参与缩放）
+STRUCTURAL_SEQ_CN_HINTS = ("行次", "序号", "版本")
+STRUCTURAL_SEQ_EN_RE = re.compile(
+    r"(?i)(?:^|[^a-z])(?:version|stt)(?:$|[^a-z])"
+)
+
+_PURE_LONG_DIGITS_RE = re.compile(r"^\d{12,}$")
+
 
 @dataclass
 class ColumnDecision:
@@ -100,6 +116,74 @@ def _is_flag_values(samples: Iterable[object]) -> bool:
     if not vals:
         return False
     return all(v in FLAG_VALUES for v in vals)
+
+
+def _detect_id_shape_guard(samples: List[object]) -> Optional[tuple[str, str]]:
+    """数值形态兜底（仅针对词表未命中的私有编号/账号列）：
+    - 返回 ("TOKENIZE", reason) 表示疑似超长定长纯数字串（>=12位，如卡号/账号/税号）；
+    - 返回 ("KEEP", reason) 表示全部为整数且呈严格等差递增序列（疑似流水号/序号/行次）；
+    - 返回 None 表示未触发兜底。
+    """
+    cleaned = [
+        v for v in samples
+        if v is not None
+        and not is_formula(v)
+        and not is_excel_error(v)
+        and not (isinstance(v, str) and not v.strip())
+    ]
+    if len(cleaned) < 3:
+        return None
+
+    # 1) 超长纯数字串（>=12 位，排除浮点数小数）
+    long_digit_lens: List[int] = []
+    all_pure_digits = True
+    for v in cleaned:
+        if isinstance(v, bool):
+            all_pure_digits = False
+            break
+        if isinstance(v, int):
+            s = str(v)
+        elif isinstance(v, str):
+            s = v.strip()
+        elif isinstance(v, float) and v.is_integer() and abs(v) >= 1e11:
+            s = str(int(v))
+        else:
+            all_pure_digits = False
+            break
+        if not _PURE_LONG_DIGITS_RE.match(s):
+            all_pure_digits = False
+            break
+        long_digit_lens.append(len(s))
+    if all_pure_digits and long_digit_lens and (max(long_digit_lens) - min(long_digit_lens) <= 2):
+        return (
+            "TOKENIZE",
+            f"ID_SHAPE_GUARD: 检测到 {len(long_digit_lens)} 个 ≥12 位定长纯数字串（疑似卡号/账号/税号），禁止 SCALE",
+        )
+
+    # 2) 全整数且严格等差递增序列（至少 4 行，防止 3 行普通示例数据误伤）
+    if len(cleaned) >= 4:
+        int_vals: List[int] = []
+        all_ints = True
+        for v in cleaned:
+            if isinstance(v, bool):
+                all_ints = False
+                break
+            if isinstance(v, int):
+                int_vals.append(v)
+            elif isinstance(v, float) and v.is_integer():
+                int_vals.append(int(v))
+            else:
+                all_ints = False
+                break
+        if all_ints and len(int_vals) >= 4:
+            diffs = [int_vals[i + 1] - int_vals[i] for i in range(len(int_vals) - 1)]
+            if all(d > 0 for d in diffs) and len(set(diffs)) == 1:
+                step = diffs[0]
+                return (
+                    "KEEP",
+                    f"ID_SHAPE_GUARD: 检测到 {len(int_vals)} 个连续等差递增整数（步长={step}，疑似流水号/行次），禁止 SCALE",
+                )
+    return None
 
 
 class ColumnClassifier:
@@ -192,6 +276,47 @@ class ColumnClassifier:
                         best_cat, best_w, best_kw = cat, float(w), kw
             if best_cat and best_w >= 0.8:
                 return self._decision_from_category(col_index, header_str, best_cat, round(best_w, 2), f"场景加权关键词 '{best_kw}' ({best_w})")
+
+        # 3.5 标识符/序号保护层（在数值分布画像判 NUMERIC_AMOUNT -> SCALE 之前拦截）
+        if header_str:
+            hl = header_str.lower()
+            for kw in SENSITIVE_ID_CN_HINTS:
+                if kw in hl:
+                    return ColumnDecision(
+                        col_index, header_str, "DIRECT_ID", "TOKENIZE", prefix="ID", domain="DIRECT_ID",
+                        confidence=0.95, reason=f"通用敏感标识词保护 '{kw}'（禁止按金额 SCALE）",
+                    )
+            m_id = SENSITIVE_ID_EN_RE.search(header_str)
+            if m_id:
+                return ColumnDecision(
+                    col_index, header_str, "DIRECT_ID", "TOKENIZE", prefix="ID", domain="DIRECT_ID",
+                    confidence=0.95, reason=f"通用敏感标识词保护 '{m_id.group(0).strip()}'（禁止按金额 SCALE）",
+                )
+            for kw in STRUCTURAL_SEQ_CN_HINTS:
+                if kw in hl:
+                    return ColumnDecision(
+                        col_index, header_str, "SEQ_ID", "KEEP", domain="SEQ_ID",
+                        confidence=0.95, reason=f"通用结构/序号词保护 '{kw}'（不参与缩放）",
+                    )
+            m_seq = STRUCTURAL_SEQ_EN_RE.search(header_str)
+            if m_seq:
+                return ColumnDecision(
+                    col_index, header_str, "SEQ_ID", "KEEP", domain="SEQ_ID",
+                    confidence=0.95, reason=f"通用结构/序号词保护 '{m_seq.group(0).strip()}'（不参与缩放）",
+                )
+
+        shape_guard = _detect_id_shape_guard(sample_list)
+        if shape_guard is not None:
+            guard_action, guard_reason = shape_guard
+            if guard_action == "TOKENIZE":
+                return ColumnDecision(
+                    col_index, header_str or f"<COL_{col_index}>", "DIRECT_ID", "TOKENIZE",
+                    prefix="ID", domain="DIRECT_ID", confidence=0.9, reason=guard_reason,
+                )
+            return ColumnDecision(
+                col_index, header_str or f"<COL_{col_index}>", "SEQ_ID", "KEEP",
+                domain="SEQ_ID", confidence=0.9, reason=guard_reason,
+            )
 
         # 4. 数值分布画像（解决如 "24-26累计" 隐含比率列的问题）
         prof = profile_samples(sample_list)

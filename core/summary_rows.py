@@ -12,9 +12,15 @@ SUMMARY_KEYWORDS: Tuple[str, ...] = (
     "小计",
     "汇总",
     "grand total",
+    "grand totals",
     "subtotal",
+    "subtotals",
     "total",
+    "totals",
 )
+
+_CN_SUMMARY_SUFFIXES: Tuple[str, ...] = ("合计", "小计", "总计", "汇总")
+_SUMMARY_MAX_LABEL_LEN = 32
 
 _AGG_FORMULA_RE = re.compile(
     r"^=\s*(?:SUM|SUMIFS|SUMIF|SUBTOTAL|AVERAGE|COUNT|COUNTA)\s*\(",
@@ -39,6 +45,12 @@ def _is_summary_label(value: object) -> bool:
             or low.startswith(kw + "(")
         ):
             return True
+    # 中文汇总后缀匹配：如“流动资产合计”“现金流入小计”“资产合计、负债和所有者权益（或股东权益）总计”
+    # 限制长度并排除校验提示/说明句，防止误伤长描述文本
+    if len(norm) <= _SUMMARY_MAX_LABEL_LEN and "提示" not in norm and "不等" not in norm:
+        for suf in _CN_SUMMARY_SUFFIXES:
+            if norm.endswith(suf):
+                return True
     return False
 
 
@@ -115,3 +127,19 @@ def detect_summary_rows(ws, data_start_row: int, max_scan_tail: int = 20) -> Lis
         else:
             break
     return sorted(found)
+
+
+def detect_mid_summary_rows(ws, data_start_row: int) -> List[int]:
+    """扫描数据区全表（含中部）识别汇总/小计/总计行及纯聚合公式行，不因遇普通数据行而中断。"""
+    max_row = ws.max_row
+    max_col = ws.max_column
+    if max_row < data_start_row or max_col <= 0:
+        return []
+    found: List[int] = []
+    for r in range(data_start_row, max_row + 1):
+        row_vals = [ws.cell(r, c).value for c in range(1, max_col + 1)]
+        if not any(v is not None and str(v).strip() != "" for v in row_vals):
+            continue
+        if any(_is_summary_label(v) for v in row_vals) or _is_aggregate_only_row(row_vals):
+            found.append(r)
+    return found

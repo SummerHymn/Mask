@@ -83,7 +83,7 @@ def run_export_health_check(
             key="summary_consistency",
             name="汇总一致性",
             level="GREEN",
-            message=f"已识别并核对 {total_summary_rows} 行顶部/底部汇总行，明细勾稽正常",
+            message=f"已识别并核对 {total_summary_rows} 行顶部/中部/底部汇总行，明细勾稽正常",
         )
     else:
         item_summary = HealthCheckItem(
@@ -134,12 +134,18 @@ def run_export_health_check(
             wb_v.close()
 
     leak_redacted = any("GUIDE_LEAK_REDACTED" in w for w in warn_list)
-    if residual_errors > 0 or leak_redacted:
+    header_above_kv = any("HEADER_ABOVE_KV_FOUND" in w for w in warn_list)
+    skipped_unheadered = any("SKIPPED_UNHEADERED_SHEET" in w for w in warn_list)
+    if residual_errors > 0 or leak_redacted or header_above_kv or skipped_unheadered:
         parts = []
         if residual_errors > 0:
             parts.append(f"残留 {residual_errors} 个 Excel 错误值")
         if leak_redacted:
             parts.append("指引曾触发反向泄密拦截并已脱敏")
+        if header_above_kv:
+            parts.append("表头上方 KV 区命中疑似敏感字段/标签（请复核）")
+        if skipped_unheadered:
+            parts.append("存在跳过表头探测的工作表（已原样保留，请人工复核）")
         item_hygiene = HealthCheckItem(
             key="hygiene_check",
             name="卫生检查",

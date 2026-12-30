@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import re
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -13,18 +14,21 @@ from openpyxl.utils import column_index_from_string
 
 from core.classifier import ColumnClassifier, ColumnDecision
 from core.fuzzy_alert import FuzzyAlert, find_similar_entities
-from core.header_detector import detect_headers
+from core.header_detector import EmptySheetError, detect_headers
 from core.health_check import run_export_health_check
 from core.numeric import is_formula, sample_scale_factor, scale_value, validate_scale_factor
 from core.text_scrubber import TextScrubber
 from core.tokenizer import Tokenizer
 from core.vault import Vault
+from core.xls_adapter import convert_xls_to_xlsx
 
 
 # --- 第一刀拆分后的显式 re-export：既有 from core.pipeline import <符号> 路径保持同一对象 ---
 from core.formula_eval import (
     _CELL_REF_RE,
     _COMPOSITE_RATIO_RE,
+    _CROSS_SHEET_CELL_RE,
+    _IF_OR_ROUND_RE,
     _QUOTED_STR_RE,
     _RANGE_REF_RE,
     _SIMPLE_DIV_RE,
@@ -32,12 +36,17 @@ from core.formula_eval import (
     _SIMPLE_SUM_RE,
     _SINGLE_CELL_REF_RE,
     _eval_add_sub_expr,
+    _eval_if_args,
+    _eval_if_round_formula,
+    _eval_scalar_expr,
     _eval_simple_concat,
     _eval_simple_div,
     _eval_simple_mul,
     _eval_simple_sum,
     _extract_formula_skeletons,
     _infer_formula_col_factor,
+    _split_top_level_args,
+    _strip_outer_func,
     assign_scale_groups,
     split_formula_columns,
 )
@@ -49,10 +58,13 @@ from core.guides import (
 )
 from core.summary_rows import (
     _AGG_FORMULA_RE,
+    _CN_SUMMARY_SUFFIXES,
+    _SUMMARY_MAX_LABEL_LEN,
     SUMMARY_KEYWORDS,
     _is_aggregate_only_row,
     _is_summary_label,
     detect_leading_summary_rows,
+    detect_mid_summary_rows,
     detect_summary_rows,
 )
 from core.values_view import (
@@ -135,6 +147,104 @@ def normalize_headers(
     return normalized
 
 
+_HEADER_ABOVE_TAX_ID_RE = re.compile(
+    r"(?<![0-9A-Za-z])(?=[0-9A-Z]*[0-9])[0-9A-Z]{15,20}(?![0-9A-Za-z])"
+)
+_HEADER_ABOVE_KV_LABELS: Tuple[str, ...] = (
+    "纳税人识别号",
+    "纳税人名称",
+    "编制单位",
+    "制表人",
+    "企业负责人",
+    "会计机构负责人",
+    "审核",
+    "经办",
+    "Employee Name",
+    "Employee ID",
+    "Authorized By",
+)
+
+
+def _scan_and_mask_header_above(
+    ws,
+    ws_vals,
+    first_header_row: int,
+    scrubber: TextScrubber,
+    tokenizer: Tokenizer,
+    warnings: List[str],
+) -> int:
+    """扫描表头行上方 KV 区（1 .. first_header_row - 1）：能明确脱敏的就地脱敏，否则告警。"""
+    if first_header_row <= 1:
+        return 0
+    hits = 0
+    for r in range(1, first_header_row):
+        for c in range(1, ws.max_column + 1):
+            cell = ws.cell(r, c)
+            if isinstance(cell, MergedCell) or not isinstance(cell.value, str):
+                continue
+            raw_text = cell.value
+            if not raw_text.strip() or is_formula(raw_text):
+                continue
+
+            updated = raw_text
+            changed = False
+
+            # 1) TextScrubber 正则扫描（手机号/身份证/邮箱/座机等）
+            res = scrubber.scrub(updated)
+            if res.total_hits > 0:
+                updated = res.text
+                changed = True
+                hits += res.total_hits
+
+            # 2) 税号/统一社会信用代码（15~20 位数字字母串）
+            def _mask_tax(match: re.Match) -> str:
+                nonlocal changed, hits
+                changed = True
+                hits += 1
+                return tokenizer.tokenize("TAX_ID", match.group(0), "TAX")
+
+            updated = _HEADER_ABOVE_TAX_ID_RE.sub(_mask_tax, updated)
+
+            # 3) 常见 KV 标签检测：同行 "标签：值" 可直接脱敏值部分；否则记 HEADER_ABOVE_KV_FOUND 告警
+            low = updated.lower()
+            matched_label = None
+            for lbl in _HEADER_ABOVE_KV_LABELS:
+                if lbl.lower() in low:
+                    matched_label = lbl
+                    break
+            if matched_label is not None:
+                kv_match = re.search(
+                    re.escape(matched_label) + r"\s*[:：]\s*(.+)$",
+                    updated,
+                    flags=re.IGNORECASE,
+                )
+                if kv_match:
+                    kv_val = kv_match.group(1).strip()
+                    is_placeholder = kv_val.startswith("${") and kv_val.endswith("}")
+                    already_masked = bool(re.match(r"^(?:TAX|KV|NOTE|ID|SUP|ORG|PER|\[)_?", kv_val))
+                    if kv_val and not is_placeholder and not already_masked:
+                        tok = tokenizer.tokenize("HEADER_KV", kv_val, "KV")
+                        updated = updated[: kv_match.start(1)] + tok + updated[kv_match.end(1) :]
+                        changed = True
+                        hits += 1
+                    elif is_placeholder or not kv_val:
+                        warnings.append(
+                            f"HEADER_ABOVE_KV_FOUND: {ws.title}!R{r}C{c} 命中表头前 KV 标签 '{matched_label}'（占位或空值，请复核）"
+                        )
+                else:
+                    warnings.append(
+                        f"HEADER_ABOVE_KV_FOUND: {ws.title}!R{r}C{c} 命中表头前 KV 标签 '{matched_label}'（边界无法自动确定，请复核）"
+                    )
+
+            if changed and updated != raw_text:
+                cell.value = updated
+                if ws_vals is not None:
+                    v_cell = ws_vals.cell(r, c)
+                    if not isinstance(v_cell, MergedCell):
+                        v_cell.value = updated
+    return hits
+
+
 def desensitize_xlsx(
     input_path: Path | str,
     output_path: Path | str,
@@ -174,7 +284,10 @@ def desensitize_xlsx(
         return group_factor_cache[group_id]
 
     input_path = Path(input_path)
+    orig_input_name = input_path.name
     output_path = Path(output_path)
+    if output_path.suffix.lower() == ".xls":
+        output_path = output_path.with_suffix(".xlsx")
     audit_path = Path(audit_path)
     howtoread_path = Path(howtoread_path) if howtoread_path else output_path.parent / "howtoread_local.md"
     values_view_path = output_path.with_name(f"{output_path.stem}_values_for_llm{output_path.suffix}")
@@ -183,9 +296,27 @@ def desensitize_xlsx(
     audit_path.parent.mkdir(parents=True, exist_ok=True)
     howtoread_path.parent.mkdir(parents=True, exist_ok=True)
 
-    wb = openpyxl.load_workbook(str(input_path), data_only=False)
-    # P1-2a：仅值视图不解析/写出外部链接（LLM 值视图自包含）；公式版 wb 保持原外部链接行为
-    wb_vals = openpyxl.load_workbook(str(input_path), data_only=True, keep_links=False) if export_values_view else None
+    xls_tmp_dir: Optional[tempfile.TemporaryDirectory] = None
+    xls_warning: Optional[str] = None
+    xls_convert_meta: Optional[Dict[str, object]] = None
+    effective_input_path = input_path
+    try:
+        if input_path.suffix.lower() == ".xls":
+            xls_tmp_dir = tempfile.TemporaryDirectory(prefix="mask_xls_")
+            tmp_xlsx_path = Path(xls_tmp_dir.name) / f"{input_path.stem}.xlsx"
+            xls_convert_meta = convert_xls_to_xlsx(input_path, tmp_xlsx_path)
+            effective_input_path = tmp_xlsx_path
+            xls_warning = (
+                f"XLS_VALUES_ONLY_CONVERTED: 原文件 '{orig_input_name}' 为 .xls 老格式，"
+                "已通过 xlrd 离线转换为临时 .xlsx（仅保留缓存值、不含公式），请核对汇总行与计算列"
+            )
+
+        wb = openpyxl.load_workbook(str(effective_input_path), data_only=False)
+        # P1-2a：仅值视图不解析/写出外部链接（LLM 值视图自包含）；公式版 wb 保持原外部链接行为
+        wb_vals = openpyxl.load_workbook(str(effective_input_path), data_only=True, keep_links=False) if export_values_view else None
+    finally:
+        if xls_tmp_dir is not None:
+            xls_tmp_dir.cleanup()
     if include_sheets is not None:
         keep_set = {s.strip() for s in include_sheets if isinstance(s, str) and s.strip()}
         matched = [ws.title for ws in wb.worksheets if ws.title in keep_set]
@@ -212,6 +343,11 @@ def desensitize_xlsx(
     unresolved_formula_cells: List[Tuple[str, int, int, str]] = []
     recomputed_concat_cells: set[Tuple[str, int, int]] = set()
     warnings: List[str] = []
+    if xls_warning is not None:
+        warnings.append(xls_warning)
+        warnings.append(
+            "XLS_SAME_SHEET_GROUP: 因源 .xls 文件不含公式依赖信息，同表 SCALE 列已默认归入同一缩放组以保留表内加减勾稽"
+        )
     free_text_hits = 0
     regex_fallback_hits = 0
 
@@ -223,16 +359,34 @@ def desensitize_xlsx(
         # Pass 1: 先对所有 sheet 做表头探测 + 分类 + TOKENIZE / SCALE
         per_sheet_plans = []
         for ws in wb.worksheets:
-            hdet = detect_headers(ws)
+            try:
+                hdet = detect_headers(ws)
+            except EmptySheetError:
+                warnings.append(
+                    f"SKIPPED_EMPTY_SHEET: 工作表 '{ws.title}' 为纯空白占位表，已跳过脱敏处理"
+                )
+                continue
+            except ValueError as exc:
+                warnings.append(
+                    f"SKIPPED_UNHEADERED_SHEET: 工作表 '{ws.title}' 未检测到可信表头行，已跳过自动化脱敏并原样保留（{exc}）"
+                )
+                continue
             sheet_meta[ws.title] = (hdet.header_rows, hdet.data_start_row, hdet.reason)
             normalized_headers_by_sheet[ws.title] = normalize_headers(hdet.resolved_headers, field_mapping=field_mapping)
             after_header_row = hdet.header_rows[-1] + 1 if hdet.header_rows else hdet.data_start_row
             head_scan_span = max(2, hdet.data_start_row - after_header_row)
             leading_summary_rows = detect_leading_summary_rows(ws, after_header_row, max_scan_head=head_scan_span)
+            mid_summary_rows = detect_mid_summary_rows(ws, hdet.data_start_row)
             trailing_summary_rows = detect_summary_rows(ws, hdet.data_start_row)
-            summary_rows = sorted(set(leading_summary_rows) | set(trailing_summary_rows))
+            summary_rows = sorted(set(leading_summary_rows) | set(mid_summary_rows) | set(trailing_summary_rows))
             summary_rows_by_sheet[ws.title] = summary_rows
             summary_row_set = set(summary_rows)
+
+            ws_vals = wb_vals[ws.title] if wb_vals is not None else None
+            if hdet.header_rows and hdet.header_rows[0] > 1:
+                free_text_hits += _scan_and_mask_header_above(
+                    ws, ws_vals, hdet.header_rows[0], scrubber, tokenizer, warnings
+                )
 
             decisions: List[ColumnDecision] = []
             norm_headers = normalized_headers_by_sheet[ws.title]
@@ -260,7 +414,10 @@ def desensitize_xlsx(
                         )
                     )
                 else:
-                    decisions.append(classifier.classify(c, header, samples))
+                    dec = classifier.classify(c, header, samples)
+                    if "ID_SHAPE_GUARD" in dec.reason:
+                        warnings.append(f"ID_SHAPE_GUARD: {ws.title}!C{c} {dec.reason}")
+                    decisions.append(dec)
             decisions = classifier.apply_neighbor_context(decisions)
 
             masked_headers: Dict[int, str] = {}
@@ -287,7 +444,13 @@ def desensitize_xlsx(
                     )
 
             scale_cols = [c for c, dec in dec_by_col.items() if dec.action == "SCALE"]
-            col_groups = assign_scale_groups(ws, scale_cols, formula_cols, data_start_row=hdet.data_start_row)
+            col_groups = assign_scale_groups(
+                ws,
+                scale_cols,
+                formula_cols,
+                data_start_row=hdet.data_start_row,
+                same_sheet_group=(xls_convert_meta is not None),
+            )
 
             # Pass 1a: 纯字面量列 (value_cols) — 先完成所有缩放/令牌化，建立基础缩放因子表
             for c in sorted(value_cols):
@@ -457,6 +620,7 @@ def desensitize_xlsx(
                 eval_rows = sorted(set(leading_summary_rows) | set(range(hdet.data_start_row, ws.max_row + 1)))
                 deferred_div_cells: List[Tuple[int, int, str]] = []
                 deferred_sum_cells: List[Tuple[int, int, str]] = []
+                deferred_if_cells: List[Tuple[int, int, str]] = []
                 for c in sorted(formula_cols | set(col_groups.keys())):
                     dec = dec_by_col.get(c)
                     if dec is None:
@@ -476,6 +640,9 @@ def desensitize_xlsx(
                             continue
                         if _SIMPLE_DIV_RE.match(formula_str) or _COMPOSITE_RATIO_RE.match(formula_str):
                             deferred_div_cells.append((r, c, formula_str))
+                            continue
+                        if _IF_OR_ROUND_RE.match(formula_str):
+                            deferred_if_cells.append((r, c, formula_str))
                             continue
 
                         if dec.action == "SCALE":
@@ -557,6 +724,32 @@ def desensitize_xlsx(
                     elif dec is not None and dec.action == "SCALE":
                         fallback_f = eff_factor if eff_factor is not None else _resolve_group_factor(col_groups.get(c, f"{ws.title}_G0"))
                         v_cell.value = scale_value(v_cell.value, fallback_f)
+
+                # 子阶段 3c: 求值 IF / ROUND / 简单跨表引用公式（依赖已重算的 SUM/DIV/跨表脱敏值）
+                for r, c, formula_str in deferred_if_cells:
+                    v_cell = ws_vals.cell(r, c)
+                    dec = dec_by_col.get(c)
+                    eff_factor = col_factors.get(c)
+                    ok, computed = _eval_if_round_formula(formula_str, ws_vals, wb_vals=wb_vals)
+                    if ok:
+                        v_cell.value = computed
+                        if isinstance(computed, str):
+                            recomputed_concat_cells.add((ws.title, r, c))
+                    elif v_cell.value is None:
+                        unresolved_formula_cells.append((ws.title, r, c, formula_str))
+                    elif dec is not None and dec.action == "SCALE":
+                        fallback_f = eff_factor if eff_factor is not None else _resolve_group_factor(col_groups.get(c, f"{ws.title}_G0"))
+                        v_cell.value = scale_value(v_cell.value, fallback_f)
+                    elif dec is not None and dec.action == "FREE_TEXT" and isinstance(v_cell.value, str) and v_cell.value.strip():
+                        res_v = scrubber.scrub(v_cell.value)
+                        if res_v.total_hits > 0:
+                            free_text_hits += res_v.total_hits
+                        if re.search(r"[\u4e00-\u9fff]", res_v.text):
+                            # 复杂无求值 FREE_TEXT IF/ROUND 公式缓存仍含中文明文：阻断外泄并告警
+                            v_cell.value = None
+                            unresolved_formula_cells.append((ws.title, r, c, formula_str))
+                        else:
+                            v_cell.value = res_v.text
 
             per_sheet_plans.append((ws, hdet, decisions, masked_headers, replaced_counts, formula_cols, summary_row_set))
 
@@ -795,6 +988,10 @@ def desensitize_xlsx(
             f"- 当前仅导出公式版：`{output_path.name}`（公式列在 `data_only=True` 下可能为空）。",
             f"- 本次出现的全部实体代号前缀：{prefix_desc}。所有代号均为**全簿唯一确定性映射**（同代号 = 同一实体，可跨表关联）。",
             "- 不同工作表的 `COL_XX` 作用域相互独立，请务必结合 Sheet 名引用。",
+            *(
+                ["- **源 `.xls` 同表同组缩放提示**：因源 `.xls` 文件不含公式依赖信息，同表所有 `SCALE` 列已默认归入同一缩放组（`*_XLS_G1`），以保留表内加减勾稽。"]
+                if xls_convert_meta is not None else []
+            ),
             *(
                 [f"- **防指纹提示**：所有比率列（`RATE_RATIO`）已轻度舍入至 `{round_ratios}` 位小数，轻微尾差属正常现象。"]
                 if round_ratios is not None else []
