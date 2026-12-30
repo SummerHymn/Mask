@@ -6,13 +6,14 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Sequence
 
 from rapidfuzz import fuzz
 
 from core.numeric import is_excel_error, is_formula
 from core.semantic import NullSemanticScorer, SemanticScorer
 from core.text_scrubber import DEFAULT_RULES_PATH, TextScrubber
+from packs import PackSpec, get_active_rules, load_packs, merge_packs
 
 
 DEFAULT_PROFILE_PATH = Path(__file__).resolve().parent.parent / "config" / "profiles" / "procurement.json"
@@ -61,7 +62,6 @@ class ColumnProfile:
 PREFIX_MAP = {
     "DIRECT_ID": "ID",
     "ORG_SPACE": "ORG",
-    "PHARMA_ENTITY": "DRUG",
     "FLAG": "FLAG",
     "FREE_TEXT": "NOTE",
 }
@@ -69,7 +69,6 @@ PREFIX_MAP = {
 DOMAIN_MAP = {
     "DIRECT_ID": "DIRECT_ID",
     "ORG_SPACE": "ORG_SUP",
-    "PHARMA_ENTITY": "PHARMA_ENTITY",
     "FLAG": "FLAG",
     "FREE_TEXT": "NOTE",
 }
@@ -197,6 +196,7 @@ class ColumnClassifier:
         semantic_scorer: Optional[SemanticScorer] = None,
         fuzzy_threshold: float = 70.0,
         max_header_len: int = 20,
+        packs: Optional[Sequence[PackSpec]] = None,
     ) -> None:
         r_path = Path(rules_path) if rules_path else DEFAULT_RULES_PATH
         with r_path.open("r", encoding="utf-8") as f:
@@ -210,6 +210,12 @@ class ColumnClassifier:
             self.category_weights: Dict[str, Dict[str, float]] = profile_cfg.get("category_weights", {})
         else:
             self.category_weights = {}
+
+        pack_rules = get_active_rules() if packs is None else merge_packs(load_packs(packs))
+        self.prefix_map: Dict[str, str] = {**PREFIX_MAP, **pack_rules.category_prefix_map}
+        self.domain_map: Dict[str, str] = {**DOMAIN_MAP, **pack_rules.category_domain_map}
+        self.org_group_hints = pack_rules.org_group_hints
+        self.org_supplier_hints = pack_rules.org_supplier_hints
 
         self.scrubber = scrubber or TextScrubber(rules_path=r_path)
         self.semantic_scorer: SemanticScorer = semantic_scorer or NullSemanticScorer()
@@ -258,12 +264,12 @@ class ColumnClassifier:
         if header_str:
             hl = header_str.lower()
             # 区分组别与供应商（避免共撞 ORG 域）
-            if any(k in hl for k in ("所属组", "组别", "部门", "团队", "采购组", "小组")):
+            if self.org_group_hints and any(k in hl for k in self.org_group_hints):
                 return ColumnDecision(
                     col_index, header_str, "ORG_SPACE", "TOKENIZE", prefix="GRP", domain="ORG_GRP",
                     confidence=0.95, reason="场景关键词匹配(内部组)",
                 )
-            if any(k in hl for k in ("客户", "供应商", "供货商", "饮片厂", "饮片企业", "公司", "合作社", "生产厂家")):
+            if self.org_supplier_hints and any(k in hl for k in self.org_supplier_hints):
                 return ColumnDecision(
                     col_index, header_str, "ORG_SPACE", "TOKENIZE", prefix="SUP", domain="ORG_SUP",
                     confidence=0.95, reason="场景关键词匹配(供应商/客户/厂)",
@@ -393,6 +399,6 @@ class ColumnClassifier:
             return ColumnDecision(col_index, header_str, "NUMERIC_AMOUNT", "SCALE", domain="NUMERIC_AMOUNT", confidence=confidence, reason=reason)
         if category == "FREE_TEXT":
             return ColumnDecision(col_index, header_str, "FREE_TEXT", "TOKENIZE", prefix="NOTE", domain="NOTE", confidence=confidence, reason=f"{reason}（整格 NOTE 令牌化防明文攻击）")
-        prefix = PREFIX_MAP.get(category, "ENT")
-        domain = DOMAIN_MAP.get(category, category)
+        prefix = self.prefix_map.get(category, "ENT")
+        domain = self.domain_map.get(category, category)
         return ColumnDecision(col_index, header_str, category, "TOKENIZE", prefix=prefix, domain=domain, confidence=confidence, reason=reason)

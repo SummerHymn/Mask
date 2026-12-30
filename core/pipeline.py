@@ -21,6 +21,7 @@ from core.text_scrubber import TextScrubber
 from core.tokenizer import Tokenizer
 from core.vault import Vault
 from core.xls_adapter import convert_xls_to_xlsx
+from packs import get_active_rules
 
 
 # --- 第一刀拆分后的显式 re-export：既有 from core.pipeline import <符号> 路径保持同一对象 ---
@@ -74,56 +75,9 @@ from core.values_view import (
 )
 
 
-STANDARD_FIELD_MAPPING: Dict[str, str] = {
-    "供应商": "supplier",
-    "供应商名称": "supplier",
-    "饮片厂": "supplier",
-    "生产企业": "supplier",
-    "客户": "customer",
-    "客户名称": "customer",
-    "品种": "drug_name",
-    "药材": "drug_name",
-    "品名": "drug_name",
-    "通用名": "drug_name",
-    "采购数量": "quantity",
-    "数量": "quantity",
-    "入库数量": "quantity",
-    "单价": "unit_price",
-    "含税单价": "unit_price",
-    "金额": "amount",
-    "采购金额": "amount",
-    "价税合计": "amount",
-    "批次": "batch_no",
-    "批号": "batch_no",
-    "合格率": "pass_rate",
-    "一次合格率": "pass_rate",
-    "一次性合格率": "pass_rate",
-    "采购员": "buyer",
-    "经办人": "buyer",
-    "组别": "group",
-    "组名": "group",
-    "部门": "group",
-    "日期": "date",
-    "采购日期": "date",
-    "备注": "note",
-    "说明": "note",
-}
-
-STANDARD_FIELD_ROUTING: Dict[str, Tuple[str, str, str, str]] = {
-    # canonical -> (category, domain, prefix, action)
-    "supplier": ("ORG_SUP", "ORG_SUP", "SUP", "TOKENIZE"),
-    "customer": ("ORG_CUS", "ORG_CUS", "CUS", "TOKENIZE"),
-    "drug_name": ("PHARMA_ENTITY", "PHARMA_ENTITY", "DRUG", "TOKENIZE"),
-    "buyer": ("PERSON", "PERSON", "PER", "TOKENIZE"),
-    "group": ("ORG_GRP", "ORG_GRP", "GRP", "TOKENIZE"),
-    "batch_no": ("BATCH_NO", "BATCH_NO", "BAT", "TOKENIZE"),
-    "note": ("NOTE", "NOTE", "NOTE", "TOKENIZE"),
-    "quantity": ("NUMERIC_QTY", "", "", "SCALE"),
-    "unit_price": ("NUMERIC_PRICE", "", "", "SCALE"),
-    "amount": ("NUMERIC_AMOUNT", "", "", "SCALE"),
-    "pass_rate": ("RATE_RATIO", "", "", "KEEP"),
-    "date": ("DATE", "", "", "KEEP"),
-}
+_DEFAULT_PACK_RULES = get_active_rules()
+STANDARD_FIELD_MAPPING: Dict[str, str] = dict(_DEFAULT_PACK_RULES.field_mapping)
+STANDARD_FIELD_ROUTING: Dict[str, Tuple[str, str, str, str]] = dict(_DEFAULT_PACK_RULES.field_routing)
 
 
 def normalize_headers(
@@ -131,7 +85,7 @@ def normalize_headers(
     field_mapping: Optional[Dict[str, str]] = None,
 ) -> Dict[int, str]:
     """使用显式字段映射字典将原始表头归一化为标准字段名；未命中项保留去除空白后的原名。"""
-    mapping = STANDARD_FIELD_MAPPING if field_mapping is None else field_mapping
+    mapping = get_active_rules().field_mapping if field_mapping is None else field_mapping
     normalized: Dict[int, str] = {}
     for col_idx, raw_header in headers.items():
         clean = "" if raw_header is None else str(raw_header).strip()
@@ -147,67 +101,24 @@ def normalize_headers(
     return normalized
 
 
-_GENERIC_FINANCIAL_HEADERS = frozenset({
-    "资产",
-    "负债",
-    "负债和所有者权益",
-    "负债和所有者权益（或股东权益）",
-    "负债和所有者权益(或股东权益)",
-    "所有者权益",
-    "所有者权益（或股东权益）",
-    "所有者权益(或股东权益)",
-    "行次",
-    "年初数",
-    "期末数",
-    "期初数",
-    "期初余额",
-    "期末余额",
-    "年初余额",
-    "年末余额",
-    "本月数",
-    "本年累计",
-    "本年累计数",
-    "上期数",
-    "本期数",
-    "上年同期",
-    "上年数",
-    "金额",
-    "项目",
-    "序号",
-    "单位",
-    "科目",
-    "科目名称",
-    "科目编码",
-    "借方",
-    "贷方",
-    "余额",
-    "备注",
-})
+_GENERIC_FINANCIAL_HEADERS = _DEFAULT_PACK_RULES.preserved_headers
 
 
-def _is_generic_financial_header(header_val: object) -> bool:
+def _is_generic_financial_header(
+    header_val: object,
+    preserved_headers: Optional[frozenset[str]] = None,
+) -> bool:
     if not isinstance(header_val, str):
         return False
     clean = re.sub(r"\s+", "", header_val).strip()
-    return clean in _GENERIC_FINANCIAL_HEADERS
+    allowed = get_active_rules().preserved_headers if preserved_headers is None else preserved_headers
+    return clean in allowed
 
 
 _HEADER_ABOVE_TAX_ID_RE = re.compile(
     r"(?<![0-9A-Za-z])(?=[0-9A-Z]*[0-9])[0-9A-Z]{15,20}(?![0-9A-Za-z])"
 )
-_HEADER_ABOVE_KV_LABELS: Tuple[str, ...] = (
-    "纳税人识别号",
-    "纳税人名称",
-    "编制单位",
-    "制表人",
-    "企业负责人",
-    "会计机构负责人",
-    "审核",
-    "经办",
-    "Employee Name",
-    "Employee ID",
-    "Authorized By",
-)
+_HEADER_ABOVE_KV_LABELS: Tuple[str, ...] = _DEFAULT_PACK_RULES.header_above_kv_labels
 
 
 def _scan_and_mask_header_above(
@@ -217,10 +128,12 @@ def _scan_and_mask_header_above(
     scrubber: TextScrubber,
     tokenizer: Tokenizer,
     warnings: List[str],
+    kv_labels: Optional[Tuple[str, ...]] = None,
 ) -> int:
     """扫描表头行上方 KV 区（1 .. first_header_row - 1）：能明确脱敏的就地脱敏，否则告警。"""
     if first_header_row <= 1:
         return 0
+    labels = get_active_rules().header_above_kv_labels if kv_labels is None else kv_labels
     hits = 0
     for r in range(1, first_header_row):
         for c in range(1, ws.max_column + 1):
@@ -253,7 +166,7 @@ def _scan_and_mask_header_above(
             # 3) 常见 KV 标签检测：同行 "标签：值" 可直接脱敏值部分；否则记 HEADER_ABOVE_KV_FOUND 告警
             low = updated.lower()
             matched_label = None
-            for lbl in _HEADER_ABOVE_KV_LABELS:
+            for lbl in labels:
                 if lbl.lower() in low:
                     matched_label = lbl
                     break
@@ -374,6 +287,10 @@ def desensitize_xlsx(
             for ws_drop in list(wb_vals.worksheets):
                 if ws_drop.title not in keep_set:
                     wb_vals.remove(ws_drop)
+    active_rules = get_active_rules()
+    field_routing = active_rules.field_routing
+    preserved_headers = active_rules.preserved_headers
+    kv_labels = active_rules.header_above_kv_labels
     scrubber = TextScrubber()
     classifier = ColumnClassifier(scrubber=scrubber)
 
@@ -431,7 +348,7 @@ def desensitize_xlsx(
             ws_vals = wb_vals[ws.title] if wb_vals is not None else None
             if hdet.header_rows and hdet.header_rows[0] > 1:
                 free_text_hits += _scan_and_mask_header_above(
-                    ws, ws_vals, hdet.header_rows[0], scrubber, tokenizer, warnings
+                    ws, ws_vals, hdet.header_rows[0], scrubber, tokenizer, warnings, kv_labels=kv_labels
                 )
 
             decisions: List[ColumnDecision] = []
@@ -444,10 +361,10 @@ def desensitize_xlsx(
                 ]
                 canon = norm_headers.get(c, "")
                 if (
-                    canon in STANDARD_FIELD_ROUTING
+                    canon in field_routing
                     and any(s is not None and str(s).strip() != "" for s in samples)
                 ):
-                    cat, dom, pref, act = STANDARD_FIELD_ROUTING[canon]
+                    cat, dom, pref, act = field_routing[canon]
                     decisions.append(
                         ColumnDecision(
                             col_index=c,
@@ -892,13 +809,13 @@ def desensitize_xlsx(
                     h_cell = ws.cell(hr, c)
                     if not isinstance(h_cell, MergedCell) and not is_formula(h_cell.value):
                         if h_cell.value is not None and str(h_cell.value).strip() != "":
-                            if not _is_generic_financial_header(h_cell.value):
+                            if not _is_generic_financial_header(h_cell.value, preserved_headers=preserved_headers):
                                 h_cell.value = masked_h
                     if ws_vals is not None:
                         vh_cell = ws_vals.cell(hr, c)
                         if not isinstance(vh_cell, MergedCell):
                             if vh_cell.value is not None and str(vh_cell.value).strip() != "":
-                                if not _is_generic_financial_header(vh_cell.value):
+                                if not _is_generic_financial_header(vh_cell.value, preserved_headers=preserved_headers):
                                     vh_cell.value = masked_h
 
             # 高敏防指纹模式：对 RATE_RATIO 列执行比率轻度舍入（消除 15 位小数跨表指纹）

@@ -4,32 +4,26 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Iterable, List
+from functools import lru_cache
+from typing import Iterable, List, Optional, Sequence, Tuple
 
 from rapidfuzz import fuzz
 
+from packs import get_active_rules
 
-COMMON_ORG_SUFFIXES = (
-    "中药材种植专业合作社",
-    "种植专业合作社",
-    "专业合作社",
-    "中药材种植有限公司",
-    "中药材开发有限公司",
-    "中药材有限公司",
-    "商贸有限公司",
-    "贸易有限公司",
-    "有限公司",
-    "有限责任公司",
-    "合作社",
-    "商贸行",
-    "香料行",
-    "药行",
-    "公司",
-)
 
-SUFFIX_RE = re.compile(
-    "(?:" + "|".join(re.escape(s) for s in sorted(COMMON_ORG_SUFFIXES, key=len, reverse=True)) + ")$"
-)
+@lru_cache(maxsize=16)
+def _compile_suffix_re(suffixes: Tuple[str, ...]) -> Optional[re.Pattern[str]]:
+    if not suffixes:
+        return None
+    return re.compile(
+        "(?:" + "|".join(re.escape(s) for s in sorted(suffixes, key=len, reverse=True)) + ")$"
+    )
+
+
+COMMON_ORG_SUFFIXES: Tuple[str, ...] = get_active_rules().org_suffixes
+
+SUFFIX_RE = _compile_suffix_re(COMMON_ORG_SUFFIXES)
 
 
 @dataclass
@@ -40,10 +34,14 @@ class FuzzyAlert:
     similarity: float
 
 
-def normalize_entity(name: str) -> str:
+def normalize_entity(name: str, suffixes: Optional[Sequence[str]] = None) -> str:
     """去除空白及常见企业/组织后缀，提取核心字号用于相似度比对。"""
     s = re.sub(r"\s+", "", name.strip())
-    return SUFFIX_RE.sub("", s) or s
+    active_suffixes = get_active_rules().org_suffixes if suffixes is None else tuple(suffixes)
+    pattern = _compile_suffix_re(active_suffixes)
+    if pattern is None:
+        return s
+    return pattern.sub("", s) or s
 
 
 def find_similar_entities(
